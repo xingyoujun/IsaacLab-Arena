@@ -41,10 +41,15 @@ class G2EvalEnvironmentCfg(ArenaEnvironmentCfg):
     hdr: str | None = None
     light_intensity: float | None = None
     """The dome light's intensity; None: the task workbench's (no dome when its room brings its lights), else 1000."""
+    grip_effort_n_m: float | None = None
+    """The grippers' drive effort limit (N m) for the whole episode; None: the task's (``task.json`` ``gripper``
+    ``effort_limit_n_m``), else the pack's (``platform.json`` ``control.gripper``), else the robot's (15, the vendor
+    USD's)."""
 
     def __post_init__(self):
         assert self.arm_mode in ("dual_arm", "left", "right"), "Unsupported arm_mode"
         assert self.light_intensity is None or self.light_intensity >= 0, "light_intensity must be non-negative"
+        assert self.grip_effort_n_m is None or self.grip_effort_n_m > 0, "grip_effort_n_m must be positive"
 
 
 class _G2EvalEnvironment:
@@ -63,7 +68,7 @@ class _G2EvalEnvironment:
         from isaaclab_arena.embodiments.common.arm_mode import ArmMode
         from isaaclab_arena.embodiments.g2.g2 import G2JointPositionActionsCfg
         from isaaclab_arena.environments.isaaclab_arena_environment import IsaacLabArenaEnvironment
-        from isaaclab_arena.g2_eval.task import REST_LIFT_M, G2EvalTask, rest_pose
+        from isaaclab_arena.g2_eval.task import REST_LIFT_M, G2EvalTask, grasp_labels, rest_pose
         from isaaclab_arena.scene.scene import Scene
         from isaaclab_arena.utils.pose import Pose
 
@@ -118,10 +123,12 @@ class _G2EvalEnvironment:
             position, quat_xyzw = rest_pose(spec, lift)
             scale = spec["scale"]
             scale = tuple(float(v) for v in scale) if isinstance(scale, list) else (float(scale),) * 3
+            # One rigid body, or an articulation carried as a whole (a mouse's buttons and wheel), as its USD says.
+            usd_path = str(root / spec["asset"])
             objects[name] = Object(
                 name=name,
-                usd_path=str(root / spec["asset"]),
-                object_type=ObjectType.RIGID,
+                usd_path=usd_path,
+                object_type=ObjectType.ARTICULATION if is_articulated(usd_path) else ObjectType.RIGID,
                 scale=scale,
                 initial_pose=Pose(
                     position_xyz=tuple(float(v) for v in position),
@@ -135,10 +142,25 @@ class _G2EvalEnvironment:
         )
         # Joint-position control of both arms at 15 Hz, as the tasks' training data were recorded.
         assert platform["control"]["action"] == "joint_position", platform["control"]
+        # Each gripper one value, proportional between closed and open (``G2JointPositionActionsCfg``).
+        assert (platform["control"].get("gripper") or {}).get("action", "proportional") == "proportional", platform[
+            "control"
+        ]
         embodiment.action_config = G2JointPositionActionsCfg()
-        # The robot the data engine collected the task's training data with, from the pack.
+        # The robot the data engine collected the task's training data with, from the pack; its bodies report
+        # contacts when the task asks what a hand holds (the pads' sensor, ``G2EvalTask``).
         robot = embodiment.scene_config.robot
-        robot.spawn = robot.spawn.replace(usd_path=str(pack_root / platform["robot"]["asset"]))
+        robot.spawn = robot.spawn.replace(
+            usd_path=str(pack_root / platform["robot"]["asset"]), activate_contact_sensors=bool(grasp_labels(task))
+        )
+        # The grippers squeeze with one fixed force all episode, the one the task's training data were collected with
+        # (G2-Eval decision 2026-12-02: a fixed force per task, never adjusted to what the hand holds).
+        effort = grip_effort(task, platform, cfg.grip_effort_n_m)
+        if effort is not None:
+            robot.actuators = {
+                **robot.actuators,
+                "grippers": robot.actuators["grippers"].replace(effort_limit_sim=effort),
+            }
         embodiment.set_initial_pose(placed({
             "position_m": robot_place["base_position_m"],
             "quat_xyzw": robot_place["base_quat_xyzw"],
@@ -201,6 +223,28 @@ def workbench_backgrounds(workbench: dict, pack_root, floor_z: float) -> list:
     parts.append(background("g2_look_table", look["table"], **seen_only))
     parts.append(background("g2_look_room", look["room"], **seen_only))
     return parts
+
+
+def grip_effort(task: dict, platform: dict, override: float | None = None) -> float | None:
+    """The grippers' drive effort limit (N m) for ``task``: ``override``, else the task's ``gripper``
+    ``effort_limit_n_m``, else the platform's (``control.gripper``), else None (the robot's own)."""
+    for value in (
+        override,
+        (task.get("gripper") or {}).get("effort_limit_n_m"),
+        ((platform.get("control") or {}).get("gripper") or {}).get("effort_limit_n_m"),
+    ):
+        if value is not None:
+            return float(value)
+    return None
+
+
+def is_articulated(usd_path: str) -> bool:
+    """Whether a task object's USD is an articulation of several rigid bodies (a mouse: its body, buttons and wheel),
+    not one rigid body (which may still carry an articulation root, as the peg does)."""
+    from pxr import Usd, UsdPhysics
+
+    stage = Usd.Stage.Open(usd_path)
+    return sum(prim.HasAPI(UsdPhysics.RigidBodyAPI) for prim in stage.Traverse()) > 1
 
 
 def spawn_settings(spec: dict) -> dict:

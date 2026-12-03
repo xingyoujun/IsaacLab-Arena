@@ -23,9 +23,9 @@ holds, popped; the step the last segment is popped with every query at its aim t
 short-circuit, so a stateful check changes the state only where it is reached.
 
 Differences from the data engine's copy: no Shapely. ``is_pointA_in_B_functional_bbox`` measures the quad with NumPy
-(the same cover test, 1e-6 m tolerance, and distances). The predicates on box footprints (``UNSUPPORTED``), on cloth
-(``is_cloth_folded``) and on grasp contacts (``is_grasped``) are not evaluated in G2-Eval: a spec naming one is
-refused when its ``Judge`` is made.
+(the same cover test, 1e-6 m tolerance, and distances). ``is_grasped`` reads what each hand holds, which the caller
+measures from the pads' contacts (``update``'s ``grasped``). The predicates on box footprints (``UNSUPPORTED``) and on
+cloth (``is_cloth_folded``) are not evaluated in G2-Eval: a spec naming one is refused when its ``Judge`` is made.
 """
 
 import numpy as np
@@ -100,6 +100,7 @@ PREDICATES = {
     "is_qpos_close": "_is_qpos_close",
     "is_all_gripper_open": "_is_all_gripper_open",
     "all_robot_back_to_origin": "_all_robot_back_to_origin",
+    "is_grasped": "_is_grasped",
 }
 """The predicates G2-Eval evaluates: name -> the ``Judge`` method that evaluates it."""
 
@@ -109,7 +110,6 @@ UNSUPPORTED = {
     "is_A_on_B_bottom": "a box footprint test",
     "is_A_bbox_cover_rect_region": "a box footprint test",
     "is_cloth_folded": "cloth",
-    "is_grasped": "grasp contacts",
 }
 """Predicates of the data engine's judge that G2-Eval does not evaluate, and what they would need."""
 
@@ -161,7 +161,15 @@ class Judge:
             result.setdefault(label, T)
         return result
 
-    def update(self, poses: dict, ee_now: dict, ee_start: dict, initial: dict, grippers: dict | None = None):
+    def update(
+        self,
+        poses: dict,
+        ee_now: dict,
+        ee_start: dict,
+        initial: dict,
+        grippers: dict | None = None,
+        grasped: dict | None = None,
+    ):
         """Judge one control step; returns ``outcome``.
 
         Args:
@@ -170,6 +178,7 @@ class Judge:
             ee_now: arm -> its end body's 4x4 pose now; ``ee_start`` the same at the episode's start.
             initial: label -> the object's 4x4 pose at the episode's start.
             grippers: arm -> gripper opening normalised to 1 open, 0 closed (``is_all_gripper_open``).
+            grasped: arm -> object -> the object's bodies that hand holds now (``is_grasped``).
         """
         if self.outcome is not None:
             return self.outcome
@@ -177,6 +186,7 @@ class Judge:
         self._now = self._poses(poses)
         self._start = self._poses(initial)
         self._ee_now, self._ee_start, self._grippers = ee_now, ee_start, grippers
+        self._grasped = grasped
         if self.pre_state is None:
             self.pre_state = {label: self._point(self._start, label) for label in self._start}
         for query in self.queries:
@@ -494,3 +504,17 @@ class Judge:
             arms[arm] = {"max_offset_m": round(float(offset.max()), 4), "turn_deg": round(turn, 2)}
             ok &= bool(np.all(offset <= check["pos_threshold"])) and turn <= check["rot_threshold"]
         return ok, arms
+
+    def _is_grasped(self, fn: str, check: dict, live: bool) -> tuple[bool, dict]:
+        """A hand holds ``label`` (an object, or a part ``<object>/<feature>``: its body): ``arm``'s hand, or any."""
+        label, arm = check["label"], check.get("arm")
+        entry = self.objects.get(label) or {}
+        name, body = entry.get("of", label), entry.get("body")
+        if self._grasped is None:
+            raise _Missing("no grasp contacts")
+        holding = []
+        for hand, objects in self._grasped.items():
+            bodies = objects.get(name) or []
+            if (arm is None or hand == arm) and bodies and (body is None or body in bodies):
+                holding.append(hand)
+        return bool(holding), {"hands": holding}

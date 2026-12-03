@@ -43,6 +43,7 @@ from isaaclab_arena.assets.register import register_asset
 from isaaclab_arena.embodiments.common.arm_mode import ArmMode
 from isaaclab_arena.embodiments.embodiment_base import EmbodimentBase
 from isaaclab_arena.embodiments.franka.franka import FrankaMimicEnv
+from isaaclab_arena.embodiments.g2.proportional_gripper import proportional_gripper
 from isaaclab_arena.utils.cameras import ArenaCameraCfg
 from isaaclab_arena.utils.pose import Pose
 
@@ -335,7 +336,11 @@ class G2DualArmActionsCfg:
 
 @configclass
 class G2JointPositionActionsCfg:
-    """Absolute joint-position actions, as the G2-Eval tasks were recorded: right joints (7), gripper (1), left joints (7), gripper (1)."""
+    """Absolute joint-position actions, as the G2-Eval tasks were recorded: right joints (7), gripper (1), left joints (7), gripper (1).
+
+    Each gripper is one value, +1 open and -1 closed, proportional between them (``proportional_gripper``), as the data
+    engine closed it: quickly to short of the object, then slowly onto it.
+    """
 
     right_arm = JointPositionActionCfg(
         asset_name="robot",
@@ -343,14 +348,14 @@ class G2JointPositionActionsCfg:
         use_default_offset=False,
         preserve_order=True,
     )
-    right_gripper = G2RightArmActionsCfg().gripper_action.copy()
+    right_gripper = proportional_gripper(G2RightArmActionsCfg().gripper_action)
     left_arm = JointPositionActionCfg(
         asset_name="robot",
         joint_names=[f"idx2{i}_arm_l_joint{i}" for i in range(1, 8)],
         use_default_offset=False,
         preserve_order=True,
     )
-    left_gripper = G2LeftArmActionsCfg().gripper_action.copy()
+    left_gripper = proportional_gripper(G2LeftArmActionsCfg().gripper_action)
 
 
 @configclass

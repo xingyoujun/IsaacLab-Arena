@@ -1,13 +1,15 @@
 {
   "repo_id": "xingyoujun/G2-Eval",
-  "revision": "9356d6dd9ed5c5a989d21d574be95868fb5fbd39",
-  "manifest_sha256": "f98f7ee4c6b1a2a287d4a9822683fefed49135ca3e5db33933dca7a98c919b20",
+  "revision": "5ae3d25f4f83f75176c0841476058b5fdf2f409c",
+  "manifest_sha256": "408aea60bd0be131796ff0e5d14e4f5ff2703cdc3a3f76b6e75fc778c2560efb",
   "tasks": [
     "clean_workcell_table",
     "gear_shaft_assembly",
     "peg_into_sleeve",
     "pick_apple",
+    "pick_block_color",
     "pick_orange",
+    "pick_specific_object",
     "stack_bowls",
     "tube_rack_insert"
   ]

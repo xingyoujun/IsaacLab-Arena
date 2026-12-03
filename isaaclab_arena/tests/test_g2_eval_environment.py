@@ -57,7 +57,7 @@ IMAGE_DIR_ENV = "G2_EVAL_TEST_IMAGE_DIR"
 """Where ``test_g2_eval_v2_head_camera`` saves each v2 task's head-camera frame (``g2eval_<task>_head.png``)."""
 
 
-def _build(name: str, enable_cameras: bool = False):
+def _build(name: str, enable_cameras: bool = False, **overrides):
     from isaaclab_arena.assets.registries import EnvironmentRegistry
     from isaaclab_arena.cli.isaaclab_arena_cli import arena_env_builder_cfg_from_argparse, get_isaaclab_arena_cli_parser
     from isaaclab_arena.environments.arena_env_builder import ArenaEnvBuilder
@@ -65,7 +65,7 @@ def _build(name: str, enable_cameras: bool = False):
 
     ensure_environments_registered()
     factory = EnvironmentRegistry().get_component_by_name(name)
-    description = factory().build(factory._legacy_argparse_cfg_type(enable_cameras=enable_cameras))
+    description = factory().build(factory._legacy_argparse_cfg_type(enable_cameras=enable_cameras, **overrides))
     argv = ["--num_envs", "1", *(["--enable_cameras"] if enable_cameras else [])]
     args = get_isaaclab_arena_cli_parser().parse_args(argv)
     return ArenaEnvBuilder(description, arena_env_builder_cfg_from_argparse(args)).make_registered()
@@ -94,6 +94,19 @@ def _write_poses(base, poses: dict) -> None:
         )
 
 
+def _pilot_holds(checks: list, arms) -> dict:
+    """What the pilot's judgement saw each hand hold: arm -> object -> [object] (``Judge.update``'s ``grasped``)."""
+    found = {arm: {} for arm in arms}
+    for check in checks:
+        if check.get("check") == "is_grasped" and check["holds"]:
+            for hand in check["hands"]:
+                found[hand][check["args"]["label"]] = [check["args"]["label"]]
+        found_nested = _pilot_holds(check.get("of") or [], arms)
+        for hand, objects in found_nested.items():
+            found[hand].update(objects)
+    return found
+
+
 def _test_g2_eval_v2_environments(simulation_app, names):
     import numpy as np
     import torch
@@ -101,7 +114,15 @@ def _test_g2_eval_v2_environments(simulation_app, names):
 
     from isaaclab_arena.g2_eval import layout
     from isaaclab_arena.g2_eval.success_check import Judge
-    from isaaclab_arena.g2_eval.task import ee_poses, gripper_openings, judges, layout_pose, object_poses
+    from isaaclab_arena.g2_eval.task import (
+        ee_poses,
+        grasp_labels,
+        grasped_objects,
+        gripper_openings,
+        judges,
+        layout_pose,
+        object_poses,
+    )
 
     for name in names:
         loaded = pack.load_task(name)
@@ -110,6 +131,7 @@ def _test_g2_eval_v2_environments(simulation_app, names):
         fixed = [obj for obj, spec in task["objects"].items() if spec["fixed"]]
         count = len(task["randomization"]["layouts"])
         lift = float(task["spawn_lift_m"])
+        held = grasp_labels(task)
         env = _build(name)
         try:
             base = env.unwrapped
@@ -142,6 +164,9 @@ def _test_g2_eval_v2_environments(simulation_app, names):
                         for t in ("success", "check_failed", "object_dropped")
                     }
                     assert not any(terms.values()), f"{name}: an idle episode ended: {terms} {judge.result()}"
+                    if held:
+                        hands = grasped_objects(base, held, gripper_openings(base, task["success_check"]["ee_bodies"]))
+                        assert not any(hands[0].values()), f"{name}: idle open hands hold {hands[0]}"
                 settled = object_poses(base, objects)[0]
                 for obj in objects:
                     moved = float(np.linalg.norm(settled[obj][:3, 3] - start[obj][:3, 3]))
@@ -159,20 +184,28 @@ def _test_g2_eval_v2_environments(simulation_app, names):
 
             # The pilot's successful end (provenance.json), written into the simulation and left to settle on the
             # physics only; judged from the pilot's start with the robot as the sim holds it (arms home, grippers open).
-            provenance = json.loads((loaded["root"] / "provenance.json").read_text())["success_check"]["poses"]
-            _write_poses(base, provenance["end"])
-            for _ in range(SETTLE_STEPS * base.cfg.decimation):
-                base.scene.write_data_to_sim()
-                base.sim.step(render=False)
-                base.scene.update(dt=base.physics_dt)
+            # An end held in a hand would fall from the robot at home: it is judged as the pilot ended, holding
+            # what the pilot's judgement saw held.
+            recorded = json.loads((loaded["root"] / "provenance.json").read_text())["success_check"]
+            provenance = recorded["poses"]
             spec = task["success_check"]
             labels = [label for label, entry in spec["objects"].items() if not entry.get("pose")]
-            end = object_poses(base, labels)[0]
+            grasped = None
+            if held:
+                end = {obj: np.asarray(provenance["end"][obj], float) for obj in labels}
+                grasped = _pilot_holds(recorded["pilot"]["checks"], spec["ee_bodies"])
+            else:
+                _write_poses(base, provenance["end"])
+                for _ in range(SETTLE_STEPS * base.cfg.decimation):
+                    base.scene.write_data_to_sim()
+                    base.sim.step(render=False)
+                    base.scene.update(dt=base.physics_dt)
+                end = object_poses(base, labels)[0]
             ends, openings = ee_poses(base, spec["ee_bodies"])[0], gripper_openings(base, spec["ee_bodies"])[0]
             initial = {obj: np.asarray(T, float) for obj, T in provenance["start"].items()}
             judge = Judge(spec)
             for _ in range(len(judge.segments) + 1):
-                judge.update(end, ends, ends, initial, openings)
+                judge.update(end, ends, ends, initial, openings, grasped)
             for obj in labels:
                 moved = float(np.linalg.norm(end[obj][:3, 3] - np.asarray(provenance["end"][obj])[:3, 3]))
                 print(f"{name} {obj}: the pilot's end settled {moved:.4f} m")

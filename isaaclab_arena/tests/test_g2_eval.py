@@ -280,9 +280,30 @@ def test_success_check_refuses_what_g2_eval_does_not_evaluate():
     }
     with pytest.raises(AssertionError, match="does not evaluate is_A_in_B"):
         Judge(spec)
-    grasp = {"fn": "any", "of": [{"fn": "is_grasped", "label": "a"}]}
-    with pytest.raises(AssertionError, match="does not evaluate is_grasped"):
-        Judge({**spec, "checks": [], "segments": [[grasp]]})
+    cloth = {"fn": "any", "of": [{"fn": "is_cloth_folded", "label": "a"}]}
+    with pytest.raises(AssertionError, match="does not evaluate is_cloth_folded"):
+        Judge({**spec, "checks": [], "segments": [[cloth]]})
+
+
+def test_is_grasped_reads_what_each_hand_holds():
+    """``is_grasped`` holds when the named arm's hand (or any hand) holds the object, as the caller measured it."""
+    box = {"box": {"min_m": [-0.02, -0.02, 0.0], "size_m": [0.04, 0.04, 0.04]}}
+    eye = np.eye(4)
+    spec = {"schema": "success_check.v1", "objects": {"block": box}, "ee_bodies": {}}
+
+    def judged(check, grasped):
+        judge = Judge({**spec, "checks": [check]})
+        judge.update({"block": eye}, {}, {}, {"block": eye}, grasped=grasped)
+        return judge.outcome == "success", judge.result()["checks"][0]
+
+    right = {"fn": "is_grasped", "label": "block", "arm": "right"}
+    held = {"left": {}, "right": {"block": ["block"]}}
+    assert judged(right, held) == (True, {**judged(right, held)[1], "hands": ["right"]})
+    assert not judged({**right, "arm": "left"}, held)[0]
+    assert judged({"fn": "is_grasped", "label": "block"}, held)[0]
+    assert not judged(right, {"left": {"block": ["block"]}, "right": {}})[0]
+    ok, check = judged(right, None)
+    assert not ok and check["problem"] == "no grasp contacts"
 
 
 def test_layouts_are_taken_in_turn():

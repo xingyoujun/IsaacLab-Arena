@@ -28,7 +28,7 @@ from isaaclab.utils.configclass import configclass
 from isaaclab_arena.embodiments.common.arm_mode import ArmMode
 from isaaclab_arena.g2_eval import layout, pack
 from isaaclab_arena.g2_eval.success import evaluate
-from isaaclab_arena.g2_eval.success_check import Judge
+from isaaclab_arena.g2_eval.success_check import Judge, calls
 from isaaclab_arena.metrics.metric_base import MetricBase
 from isaaclab_arena.metrics.success_rate import SuccessRateMetric
 from isaaclab_arena.tasks.task_base import TaskBase
@@ -47,11 +47,53 @@ GRIPPER_JOINTS = (("l", "idx41", "idx31"), ("r", "idx81", "idx71"))
 """Per gripper: side, outer and inner finger joint prefixes (outer opens positive, inner negative)."""
 ARMS = {"left": "l", "right": "r"}
 """The success check's arm names and their gripper sides."""
+PAD_LINKS = {arm: (f"gripper_{side}_inner_link4", f"gripper_{side}_outer_link4") for arm, side in ARMS.items()}
+"""Per arm, the finger links carrying its pads (the data engine's ``pad_links`` of the G2 Omnipicker)."""
+PADS_SENSOR = "g2_eval_pads"
+"""The scene name of the sensor measuring the pads' contact forces against the objects ``is_grasped`` names."""
+PAD_FORCE_MIN_N = 0.05
+"""A pad presses on an object when their contact force exceeds this (the data engine's contact audit)."""
+GRASP_OPEN_ABOVE = 0.9
+"""A gripper opened past this fraction holds nothing, whatever its pads touch (the data engine's)."""
 
 
 def is_v2(task: dict) -> bool:
     """Whether a ``task.json`` is a ``g2.eval.task.v2`` task (judged by its ``success_check``)."""
     return task["schema"] == pack.TASK_SCHEMA_CHECK
+
+
+def grasp_labels(task: dict) -> list[str]:
+    """The objects a v2 task's success check asks a hand to hold (``is_grasped``), or none."""
+    if not is_v2(task):
+        return []
+    found = set()
+
+    def visit(node):
+        if isinstance(node, dict):
+            if node.get("fn") == "is_grasped":
+                entry = task["success_check"]["objects"].get(node["label"]) or {}
+                found.add(entry.get("of", node["label"]))
+            for value in node.values():
+                visit(value)
+        elif isinstance(node, list):
+            for value in node:
+                visit(value)
+
+    visit({k: v for k, v in task["success_check"].items() if k != "objects"})
+    assert calls(task["success_check"], "is_grasped") == bool(found)
+    return sorted(found)
+
+
+def body_prim_path(obj: Object) -> str:
+    """The prim path of a G2-Eval object's one rigid body (its USD's ``Links/<link>``, below the object's prim)."""
+    from pxr import Usd, UsdPhysics
+
+    stage = Usd.Stage.Open(obj.usd_path)
+    root = stage.GetDefaultPrim().GetPath()
+    bodies = [prim.GetPath() for prim in stage.Traverse() if prim.HasAPI(UsdPhysics.RigidBodyAPI)]
+    assert len(bodies) == 1, f"{obj.name}: a G2-Eval object is one rigid body, its USD has {len(bodies)}"
+    relative = bodies[0].MakeRelativePath(root)
+    return obj.get_prim_path() if str(relative) == "." else f"{obj.get_prim_path()}/{relative}"
 
 
 def contact_sensor_name(obj: str, target: str) -> str:
@@ -83,6 +125,18 @@ class G2EvalTask(TaskBase):
         for obj, target in contact_pairs(task):
             cfg = objects[obj].get_contact_sensor_cfg(contact_against_object=objects[target])
             sensors.append((contact_sensor_name(obj, target), type(cfg), cfg))
+        held = grasp_labels(task)
+        if held:
+            # The four pads (the environment spawns the robot with contact reporting), each against
+            # the objects a hand must hold.
+            from isaaclab.sensors import ContactSensorCfg
+
+            links = "|".join(link for arm in ARMS for link in PAD_LINKS[arm])
+            cfg = ContactSensorCfg(
+                prim_path=f"{{ENV_REGEX_NS}}/Robot/({links})",
+                filter_prim_paths_expr=[body_prim_path(objects[label]) for label in held],
+            )
+            sensors.append((PADS_SENSOR, type(cfg), cfg))
         self.scene_config = make_configclass("G2EvalSceneCfg", sensors)() if sensors else None
 
     def get_scene_cfg(self):
@@ -160,6 +214,8 @@ def reset_layout(env: ManagerBasedEnv, env_ids: torch.Tensor, name: str) -> None
     """
     from scipy.spatial.transform import Rotation
 
+    import warp as wp
+
     if env_ids is None:
         return
     task = pack.load_task(name)["task"]
@@ -194,6 +250,11 @@ def reset_layout(env: ManagerBasedEnv, env_ids: torch.Tensor, name: str) -> None
             asset.write_root_velocity_to_sim_index(
                 root_velocity=torch.zeros((1, 6), dtype=torch.float32, device=env.device), env_ids=index
             )
+            if hasattr(asset, "joint_names") and asset.joint_names:
+                # An articulated object's parts (a mouse's buttons) back where its USD rests them.
+                joints = wp.to_torch(asset.data.default_joint_pos)[index]
+                asset.write_joint_position_to_sim_index(position=joints, env_ids=index)
+                asset.write_joint_velocity_to_sim_index(velocity=torch.zeros_like(joints), env_ids=index)
 
 
 def object_poses(env: ManagerBasedEnv, objects: list[str]) -> list[dict[str, np.ndarray]]:
@@ -258,6 +319,31 @@ def gripper_openings(env: ManagerBasedEnv, arms) -> list[dict[str, float]]:
     return openings
 
 
+def grasped_objects(env: ManagerBasedEnv, labels: list[str], openings: list[dict]) -> list[dict]:
+    """Per environment, per arm, per object of ``labels`` (the pads sensor's filters, in order), the object's bodies
+    that hand holds now: pressed on by both its pads, its gripper not open past ``GRASP_OPEN_ABOVE`` (the data
+    engine's ``grasped_bodies``; a G2-Eval object is one body, named after it)."""
+    import warp as wp
+
+    sensor = env.scene[PADS_SENSOR]
+    force = wp.to_torch(sensor.data.force_matrix_w)
+    assert force.shape[1:3] == (4, len(labels)), f"pads sensor {tuple(force.shape)}, labels {labels}"
+    pressed = (torch.linalg.norm(force, dim=-1) > PAD_FORCE_MIN_N).detach().cpu().numpy()
+    rows = {link: index for index, link in enumerate(sensor.body_names)}
+    found = []
+    for env_id in range(env.num_envs):
+        hands = {}
+        for arm, links in PAD_LINKS.items():
+            hands[arm] = {}
+            if arm not in openings[env_id] or openings[env_id][arm] >= GRASP_OPEN_ABOVE:
+                continue
+            for column, label in enumerate(labels):
+                if sum(bool(pressed[env_id, rows[link], column]) for link in links) >= 2:
+                    hands[arm][label] = [label]
+        found.append(hands)
+    return found
+
+
 def judges(env: ManagerBasedEnv, name: str) -> dict:
     """The environments' judges of a v2 task: env id -> ``judge`` and its start (``initial``, ``ee_start``)."""
     found = env.__dict__.setdefault("_g2_eval_judges", {})
@@ -278,18 +364,23 @@ def judge_outcomes(env: ManagerBasedEnv, name: str) -> list[str | None]:
     cached = env.__dict__.get("_g2_eval_outcomes")
     if cached is not None and cached[0] == step:
         return cached[1]
-    spec = pack.load_task(name)["task"]["success_check"]
+    task = pack.load_task(name)["task"]
+    spec = task["success_check"]
     labels = [label for label, entry in spec["objects"].items() if not entry.get("pose")]
     poses = object_poses(env, labels)
     ends = ee_poses(env, spec["ee_bodies"])
     openings = gripper_openings(env, spec["ee_bodies"])
+    held = grasp_labels(task)
+    grasped = grasped_objects(env, held, openings) if held else [None] * env.num_envs
     outcomes = []
     for env_id, state in sorted(judges(env, name).items()):
         if state["initial"] is None:
             state["initial"], state["ee_start"] = poses[env_id], ends[env_id]
         judge = state["judge"]
         outcomes.append(
-            judge.update(poses[env_id], ends[env_id], state["ee_start"], state["initial"], openings[env_id])
+            judge.update(
+                poses[env_id], ends[env_id], state["ee_start"], state["initial"], openings[env_id], grasped[env_id]
+            )
         )
     env.__dict__["_g2_eval_outcomes"] = (step, outcomes)
     return outcomes
