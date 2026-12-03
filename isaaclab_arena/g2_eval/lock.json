@@ -1,7 +1,7 @@
 {
   "repo_id": "xingyoujun/G2-Eval",
-  "revision": "5ae3d25f4f83f75176c0841476058b5fdf2f409c",
-  "manifest_sha256": "408aea60bd0be131796ff0e5d14e4f5ff2703cdc3a3f76b6e75fc778c2560efb",
+  "revision": "c703721706136c011e8fa268c4f4459a5e2bffc5",
+  "manifest_sha256": "1671e044f3a2786ba920fbdbd3078bc3d0309ca4cf0a59881c80f0b1bca9243f",
   "tasks": [
     "clean_workcell_table",
     "gear_shaft_assembly",
